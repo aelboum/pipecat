@@ -874,6 +874,42 @@ class TestExternalUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(stopped)
 
+    async def test_non_finalized_transcript_after_stop_still_fires_via_idle_poll(self):
+        """A transcript that never arrives finalized (e.g. the STT backend
+        never confirms a requested finalize) is not lost -- it still stops
+        the turn once the idle-timeout poll notices, same as before the
+        finalized fast path existed. This is the accepted, understood
+        latency trade-off for that narrower case: AuraVox/Dograh's own
+        request_finalize()/confirm_finalize() wiring (see
+        PIPECAT_REBASE_PLAN.md) means the primary production path already
+        gets finalized=True and the immediate fast path above; this test
+        pins the documented fallback behavior for when it doesn't.
+        """
+        task_manager = TaskManager()
+        task_manager.setup(TaskManagerParams(loop=asyncio.get_running_loop()))
+        strategy = ExternalUserTurnStopStrategy(timeout=AGGREGATION_TIMEOUT)
+        await strategy.setup(task_manager)
+        stopped = False
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stopped
+            stopped = True
+
+        await strategy.process_frame(UserStartedSpeakingFrame())
+        await strategy.process_frame(UserStoppedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="Never confirmed final", user_id="cat", timestamp="")
+        )
+        self.assertFalse(stopped)
+
+        # No further frames arrive -- the idle-timeout poll is what must
+        # eventually notice and fire, not the fast path.
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertTrue(stopped)
+
+        await strategy.cleanup()
+
     async def test_new_external_start_clears_pending_stop_before_finalized_transcript(self):
         strategy = ExternalUserTurnStopStrategy(timeout=10.0)
         stopped = False
@@ -900,6 +936,76 @@ class TestExternalUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertFalse(stopped)
+
+    async def test_cleanup_during_pending_idle_poll_does_not_fire_stop(self):
+        """Teardown while the idle-timeout poll is still armed must not fire.
+
+        Pipeline teardown (EndFrame/CancelFrame) can reach this strategy
+        while a non-finalized transcript is still waiting on the idle-poll
+        fallback (see test_non_finalized_transcript_after_stop_still_fires_via_idle_poll).
+        cleanup() must cancel that pending task cleanly -- no
+        on_user_turn_stopped fire after teardown has started, and no
+        exception from the cancellation itself.
+        """
+        task_manager = TaskManager()
+        task_manager.setup(TaskManagerParams(loop=asyncio.get_running_loop()))
+        strategy = ExternalUserTurnStopStrategy(timeout=AGGREGATION_TIMEOUT)
+        await strategy.setup(task_manager)
+        stopped = False
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stopped
+            stopped = True
+
+        await strategy.process_frame(UserStartedSpeakingFrame())
+        await strategy.process_frame(UserStoppedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="Never confirmed final", user_id="cat", timestamp="")
+        )
+        self.assertFalse(stopped)
+
+        # Teardown races the idle-poll timeout -- cleanup happens first.
+        await strategy.cleanup()
+
+        # Give the cancelled task's loop iteration a chance to run; it must
+        # not have fired on_user_turn_stopped after cancellation.
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertFalse(stopped)
+
+        # cleanup() must be safely callable again (e.g. a second EndFrame),
+        # without raising.
+        await strategy.cleanup()
+
+    async def test_cleanup_after_normal_stop_is_idempotent(self):
+        """cleanup() after a strategy already fired its stop must not raise.
+
+        Covers the ordinary teardown path -- turn stops, then the pipeline
+        shuts down and cleans up every stop strategy.
+        """
+        strategy = ExternalUserTurnStopStrategy(timeout=10.0)
+        stopped = False
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stopped
+            stopped = True
+
+        await strategy.process_frame(UserStartedSpeakingFrame())
+        await strategy.process_frame(UserStoppedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(
+                text="How are you?",
+                user_id="cat",
+                timestamp="",
+                finalized=True,
+            )
+        )
+        self.assertTrue(stopped)
+
+        # ExternalUserTurnStopStrategy() (no explicit setup()) has no
+        # _task_handler running -- cleanup() must still be a safe no-op.
+        await strategy.cleanup()
 
 
 class TestExternalUserTurnCompletionStopStrategy(unittest.IsolatedAsyncioTestCase):
