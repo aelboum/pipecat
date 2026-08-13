@@ -161,13 +161,6 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # Preserve the debounce for non-finalized transcripts, which may be
         # followed by additional transcription chunks.
         self._event.set()
-        # The stop signal often arrives before its transcript (there can still
-        # be a trailing interim result in flight when it does), which blocks
-        # the immediate trigger in _handle_user_stopped_speaking. Re-check now
-        # that the transcript is in and interim results are cleared, instead
-        # of leaving it to the idle-timeout poll to notice up to `timeout`
-        # seconds later.
-        await self._maybe_trigger_user_turn_stopped()
 
     async def _task_handler(self):
         """Asynchronously monitor transcriptions and trigger user end turn when ready.
